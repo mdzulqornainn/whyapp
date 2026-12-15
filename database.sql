@@ -16,6 +16,18 @@ CREATE TABLE IF NOT EXISTS room (
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 );
 
+CREATE TABLE IF NOT EXISTS app_session (
+    token_hash CHAR(64) PRIMARY KEY,
+    user_id CHAR(36) NOT NULL,
+    expires_at DATETIME NOT NULL,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    CONSTRAINT fk_session_pengguna
+        FOREIGN KEY (user_id) REFERENCES pengguna(user_id)
+        ON DELETE CASCADE
+        ON UPDATE CASCADE,
+    INDEX idx_session_expiry (expires_at)
+);
+
 CREATE TABLE IF NOT EXISTS chat (
     id_chat BIGINT AUTO_INCREMENT PRIMARY KEY,
     room_id VARCHAR(32) NOT NULL,
@@ -23,7 +35,9 @@ CREATE TABLE IF NOT EXISTS chat (
     -- Lawan bicara yang ada di room saat pesan dikirim. Riwayat hanya
     -- ditampilkan ke pengirim (user_id) dan penerima (penerima_id).
     penerima_id CHAR(36) NULL,
-    pesan TEXT NOT NULL,
+    -- Versi baru menyimpan version byte + IV + ciphertext AES-GCM.
+    -- BYTE lama berisi frame bit; aplikasi masih dapat menampilkannya.
+    pesan BLOB NOT NULL,
     waktu_kirim TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
     CONSTRAINT fk_chat_room
         FOREIGN KEY (room_id) REFERENCES room(room_id)
@@ -39,12 +53,3 @@ CREATE TABLE IF NOT EXISTS chat (
         ON UPDATE CASCADE,
     INDEX idx_chat_room_time (room_id, waktu_kirim)
 );
-
--- Password dummy berikut menggunakan format bcrypt.
-INSERT INTO pengguna (user_id, nama_pengguna, password) VALUES
-    ('11111111-1111-1111-1111-111111111111', 'alice', '$2b$12$4hLz27wsKIzcv99ro4adhuBXrC9RV9ciL5Zi/OywI71vdNHrDVkha'),
-    ('22222222-2222-2222-2222-222222222222', 'bob', '$2b$12$4hLz27wsKIzcv99ro4adhuBXrC9RV9ciL5Zi/OywI71vdNHrDVkha')
-ON DUPLICATE KEY UPDATE nama_pengguna = VALUES(nama_pengguna);
-
-INSERT INTO room (room_id) VALUES ('DEMO')
-ON DUPLICATE KEY UPDATE room_id = VALUES(room_id);
