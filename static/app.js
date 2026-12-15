@@ -3,9 +3,11 @@
 const app = document.querySelector("#app");
 const roomPattern = /^[A-Z0-9-]{4,32}$/;
 const SIGNAL_BIT_WIDTH = 34;
+const MAX_MESSAGE_CHARS = 5955;
 
 let username = "";
 let closeActiveRoom = null;
+let pendingRoomKey = "";
 
 function escapeHtml(text) {
   return String(text).replace(/[&<>"']/g, (character) => ({
@@ -44,32 +46,120 @@ function bytesToText(bytes) {
   return extendedAsciiDecoder.decode(bytes);
 }
 
-// XOR bekerja pada kode ASCII setiap karakter dan kunci (Room ID).
-function xorBytes(bytes, key) {
-  const keyBytes = asciiToBytes(key);
-  const result = new Uint8Array(bytes.length);
-
-  bytes.forEach((value, index) => {
-    result[index] = value ^ keyBytes[index % keyBytes.length];
-  });
-
-  return result;
-}
-
-function encrypt(text, roomId) {
-  return xorBytes(asciiToBytes(text), roomId);
-}
-
-function decryptBytes(bytes, roomId) {
-  return xorBytes(bytes, roomId);
-}
-
 function bytesToBase64(bytes) {
-  return btoa(String.fromCharCode(...bytes));
+  let binary = "";
+  bytes.forEach((value) => { binary += String.fromCharCode(value); });
+  return btoa(binary);
 }
 
-function base64ToBytes(value) {
-  return Uint8Array.from(atob(value), (character) => character.charCodeAt(0));
+function bytesToBase64Url(bytes) {
+  return bytesToBase64(bytes).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
+}
+
+function base64UrlToBytes(value) {
+  if (!/^[A-Za-z0-9_-]+$/.test(value)) throw new Error("Kode enkripsi tidak valid.");
+  const base64 = value.replace(/-/g, "+").replace(/_/g, "/");
+  return Uint8Array.from(atob(base64 + "=".repeat((4 - base64.length % 4) % 4)), (character) => character.charCodeAt(0));
+}
+
+function createRoomKey() {
+  return bytesToBase64Url(crypto.getRandomValues(new Uint8Array(32)));
+}
+
+function validateRoomKey(value) {
+  return base64UrlToBytes(value).length === 32;
+}
+
+function packFrameBits(bits) {
+  const packed = new Uint8Array(Math.ceil(bits.length / 8));
+  for (let index = 0; index < bits.length; index += 1) {
+    if (bits[index] === "1") packed[Math.floor(index / 8)] |= 1 << (7 - (index % 8));
+  }
+  return packed;
+}
+
+function unpackFrameBits(packed, frameCount) {
+  if (!Number.isInteger(frameCount) || frameCount < 1 || frameCount > MAX_MESSAGE_CHARS) return null;
+  const bitCount = frameCount * 11;
+  if (packed.length !== Math.ceil(bitCount / 8)) return null;
+  let bits = "";
+  for (let index = 0; index < bitCount; index += 1) {
+    bits += (packed[Math.floor(index / 8)] >> (7 - (index % 8))) & 1;
+  }
+  return bits;
+}
+
+function frameCountAdditionalData(frameCount) {
+  const data = new Uint8Array(4);
+  new DataView(data.buffer).setUint32(0, frameCount);
+  return data;
+}
+
+async function encryptFrame(frameBits, roomKey) {
+  if (!frameBits || frameBits.length % 11 !== 0 || !/^[01]+$/.test(frameBits)) {
+    throw new Error("Frame pesan tidak valid.");
+  }
+  const key = await crypto.subtle.importKey(
+    "raw",
+    base64UrlToBytes(roomKey),
+    { name: "AES-GCM" },
+    false,
+    ["encrypt"],
+  );
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const cipher = await crypto.subtle.encrypt(
+    { name: "AES-GCM", iv, additionalData: frameCountAdditionalData(frameBits.length / 11) },
+    key,
+    packFrameBits(frameBits),
+  );
+  return {
+    frameCount: frameBits.length / 11,
+    iv: bytesToBase64Url(iv),
+    cipher: bytesToBase64Url(new Uint8Array(cipher)),
+  };
+}
+
+async function decryptFrame(envelope, roomKey) {
+  if (
+    !Number.isInteger(envelope.frameCount)
+    || envelope.frameCount < 1
+    || envelope.frameCount > MAX_MESSAGE_CHARS
+  ) throw new Error("Jumlah frame tidak valid.");
+  const key = await crypto.subtle.importKey(
+    "raw",
+    base64UrlToBytes(roomKey),
+    { name: "AES-GCM" },
+    false,
+    ["decrypt"],
+  );
+  const plaintext = await crypto.subtle.decrypt(
+    {
+      name: "AES-GCM",
+      iv: base64UrlToBytes(envelope.iv),
+      additionalData: frameCountAdditionalData(envelope.frameCount),
+    },
+    key,
+    base64UrlToBytes(envelope.cipher),
+  );
+  const frameBits = unpackFrameBits(new Uint8Array(plaintext), envelope.frameCount);
+  if (!frameBits) throw new Error("Panjang frame terenkripsi tidak valid.");
+  return frameBits;
+}
+
+function frameBitsToBytes(bits) {
+  if (!bits || bits.length % 11 !== 0 || !/^[01]+$/.test(bits)) return null;
+  const bytes = [];
+  for (let index = 0; index < bits.length; index += 11) {
+    const frame = bits.slice(index, index + 11);
+    const data = frame.slice(1, 9);
+    if (
+      frame[0] !== "1"
+      || frame[9] !== String([...data].filter((bit) => bit === "1").length % 2)
+      || frame[10] === data[7]
+    ) return null;
+    bytes.push(Number.parseInt(data, 2));
+  }
+  return Uint8Array.from(bytes);
 }
 
 function bytesToBinary(bytes) {
@@ -111,8 +201,8 @@ function createSignalFrame(bytes) {
   };
 }
 
-// Frame bit (START + DATA 8 bit + PARITY + END per byte) yang disimpan
-// apa adanya di kolom `pesan` tabel `chat`.
+// Frame bit dipakai untuk visualisasi; record database menyimpan bitstream
+// terkemas dan ciphertext AES-GCM.
 function encodeStoredMessage(bytes) {
   return createSignalFrame(bytes).bits;
 }
@@ -128,10 +218,6 @@ function createSignalImage(frameBits) {
   const low = 93;
   let level = 0;
 
-  // REVISI: jika bit pertama (START) bernilai 0, level dibalik di awal
-  // supaya tidak ada garis vertikal paling awal (konsisten dengan START 1).
-  if (frameBits[0] === "0") level ^= 1;
-
   let path = `M ${leftMargin} ${level ? high : low}`;
   let bitLabels = "";
 
@@ -140,10 +226,8 @@ function createSignalImage(frameBits) {
     const middle = left + bitWidth / 2;
     const right = left + bitWidth;
 
-// Differential Manchester: bit 0 berubah di awal, bit 1 tidak.
-    // REVISI: bit pertama (index 0) tidak digambar transisinya, karena
-    // sudah diterapkan lewat level awal di atas.
-    if (bit === "0" && index !== 0) {
+    // Level awal LOW; bit 0 bertransisi di awal bit, dan semua bit di tengah.
+    if (bit === "0") {
       level ^= 1;
       path += ` L ${left} ${level ? high : low}`;
     }
@@ -152,15 +236,9 @@ function createSignalImage(frameBits) {
     level ^= 1;
     path += ` L ${middle} ${level ? high : low} L ${right} ${level ? high : low}`;
 
-   // REVISI: garis bantu di batas kiri bit pertama tidak digambar,
-    // supaya START 0 tampil sama dengan START 1 (tanpa garis paling awal).
-    const gridLine = index === 0
-      ? ""
-      : `<line x1="${left}" y1="27" x2="${left}" y2="104" class="grid"/>`;
-
     bitLabels += `
       <text x="${left + bitWidth / 2}" y="18" text-anchor="middle">${bit}</text>
-      ${gridLine}`;
+      <line x1="${left}" y1="27" x2="${left}" y2="104" class="grid"/>`;
   });
 
   const svg = `
@@ -258,7 +336,7 @@ function showEntryPage(mode = "login", message = "") {
   });
 }
 
-function showHomePage() {
+function showHomePage(initialError = "") {
   app.innerHTML = `
     ${navigation("home")}
     <main class="content">
@@ -267,15 +345,21 @@ function showHomePage() {
       <div class="columns">
         <section class="card">
           <h2>Buat room baru</h2>
-          <p class="muted">Room ID juga menjadi kunci XOR.</p>
+          <p class="muted">Kunci AES-GCM acak dibuat terpisah dari Room ID. Bagikan keduanya lewat kanal tepercaya.</p>
           <button id="generate-room">Buat Room ID</button>
           <div id="new-room"></div>
         </section>
         <section class="card">
           <h2>Gabung ke room</h2>
           <form id="join-form" class="form">
-            <input id="room-input" maxlength="32" placeholder="Contoh: ABCD-2345">
-            <div id="join-error" class="error"></div>
+            <label>Room ID
+              <input id="room-input" maxlength="32" placeholder="Contoh: ABCD-2345" required>
+            </label>
+            <label>Kode enkripsi (43 karakter)
+              <input id="room-key-input" type="password" minlength="43" maxlength="43"
+                     autocomplete="off" required>
+            </label>
+            <div id="join-error" class="error">${escapeHtml(initialError)}</div>
             <button type="submit">Gabung</button>
           </form>
         </section>
@@ -288,8 +372,10 @@ function showHomePage() {
     const output = document.querySelector("#new-room");
     button.disabled = true;
     let newRoom;
+    let newRoomKey;
     try {
       ({ roomId: newRoom } = await api("/api/rooms", { method: "POST" }));
+      newRoomKey = createRoomKey();
     } catch (requestError) {
       output.innerHTML = `<div class="error">${escapeHtml(requestError.message)}</div>`;
       return;
@@ -297,9 +383,12 @@ function showHomePage() {
       button.disabled = false;
     }
     output.innerHTML = `
-      <p><code>${escapeHtml(newRoom)}</code></p>
+      <p>Room ID: <code>${escapeHtml(newRoom)}</code></p>
+      <p>Kunci rahasia: <code>${escapeHtml(newRoomKey)}</code></p>
+      <p class="muted">Kirim kunci melalui kanal tepercaya yang berbeda. Kunci tidak disimpan di server.</p>
       <button id="open-room" class="secondary">Masuk ke room</button>`;
     document.querySelector("#open-room").addEventListener("click", () => {
+      pendingRoomKey = newRoomKey;
       location.hash = `#/room/${newRoom}`;
     });
   });
@@ -313,7 +402,15 @@ function showHomePage() {
       error.textContent = "Room ID harus 4-32 karakter.";
       return;
     }
+    const roomKey = document.querySelector("#room-key-input").value.trim();
+    try {
+      if (!validateRoomKey(roomKey)) throw new Error("Panjang kunci harus 32 byte.");
+    } catch {
+      error.textContent = "Kode enkripsi tidak valid. Masukkan kunci 43 karakter yang dibagikan pembuat room.";
+      return;
+    }
 
+    pendingRoomKey = roomKey;
     location.hash = `#/room/${roomId}`;
   });
 }
@@ -338,6 +435,7 @@ function showProfilePage() {
     try {
       await api("/api/logout", { method: "POST" });
       username = "";
+      pendingRoomKey = "";
       location.hash = "#/login";
     } catch (requestError) {
       error.textContent = requestError.message;
@@ -353,7 +451,7 @@ function statusLabel(name, value) {
   return `<span class="${className}">${name}: ${value}</span>`;
 }
 
-function showRoomPage(roomId) {
+function showRoomPage(roomId, roomKey) {
   app.innerHTML = `
     <div class="room">
       <header class="room-header">
@@ -365,16 +463,18 @@ function showRoomPage(roomId) {
           <div id="room-error" class="error"></div>
         </div>
       </header>
+      <section id="metrics-panel" class="metrics-panel" aria-live="polite"></section>
       <main id="messages" class="messages"></main>
       <footer class="composer">
         <form id="message-form">
-          <input id="message-input" disabled placeholder="Menunggu koneksi P2P...">
+          <input id="message-input" maxlength="${MAX_MESSAGE_CHARS}" disabled
+                 placeholder="Menunggu koneksi P2P...">
           <button disabled>Kirim</button>
         </form>
       </footer>
     </div>`;
 
-  closeActiveRoom = startWebRTC(roomId);
+  closeActiveRoom = startWebRTC(roomId, roomKey);
 
   document.querySelector("#back-home").addEventListener("click", (event) => {
     event.preventDefault();
@@ -386,12 +486,34 @@ function showRoomPage(roomId) {
   });
 }
 
-function startWebRTC(roomId) {
+function startWebRTC(roomId, roomKey) {
   const socket = io();
   const statuses = { signaling: "connecting", peer: "waiting", ice: "new", channel: "closed" };
   const messages = document.querySelector("#messages");
   const input = document.querySelector("#message-input");
   const sendButton = document.querySelector("#message-form button");
+  const metrics = {
+    startedAt: performance.now(),
+    signalingMs: null,
+    connectionMs: null,
+    historyMs: null,
+    serverHistoryMs: null,
+    historyCount: 0,
+    iceRoute: "menunggu",
+    sent: 0,
+    delivered: 0,
+    persisted: 0,
+    rtts: [],
+  };
+  const pendingMessages = new Map();
+  let activeRoomKey = roomKey;
+  let historyRequestedAt = metrics.startedAt;
+  const iceServersPromise = api("/api/ice-config")
+    .then((config) => config.iceServers)
+    .catch((error) => {
+      document.querySelector("#room-error").textContent = error.message;
+      return null;
+    });
   let peerConnection = null;
   let dataChannel = null;
   let remoteSocketId = null;
@@ -409,13 +531,56 @@ function startWebRTC(roomId) {
     const ready = statuses.channel === "open";
     input.disabled = !ready;
     sendButton.disabled = !ready;
+    renderMetrics();
+  }
+
+  function renderMetrics() {
+    const panel = document.querySelector("#metrics-panel");
+    if (!panel) return;
+    const averageRtt = metrics.rtts.length
+      ? metrics.rtts.reduce((sum, value) => sum + value, 0) / metrics.rtts.length
+      : null;
+    const values = [
+      ["Waktu buka DataChannel", metrics.connectionMs],
+      ["Latensi RTT rata-rata", averageRtt],
+      ["Pengambilan riwayat", metrics.historyMs],
+      ["Waktu query riwayat server", metrics.serverHistoryMs],
+    ];
+    const bars = values.filter(([, value]) => Number.isFinite(value));
+    const maxValue = Math.max(1, ...bars.map(([, value]) => value));
+    panel.innerHTML = `
+      <details>
+        <summary>Pengukuran sesi (hasil langsung dari browser ini)</summary>
+        <table>
+          <thead><tr><th>Indikator</th><th>Hasil</th></tr></thead>
+          <tbody>
+            <tr><td>Waktu signaling</td><td>${metrics.signalingMs === null ? "menunggu" : `${metrics.signalingMs.toFixed(1)} ms`}</td></tr>
+            <tr><td>Waktu koneksi P2P hingga DataChannel terbuka</td><td>${metrics.connectionMs === null ? "menunggu" : `${metrics.connectionMs.toFixed(1)} ms`}</td></tr>
+            <tr><td>Tipe kandidat ICE terpilih (lokal / peer)</td><td>${metrics.iceRoute}</td></tr>
+            <tr><td>Pesan terkirim / diterima</td><td>${metrics.delivered} / ${metrics.sent} (${metrics.sent ? `${((metrics.delivered / metrics.sent) * 100).toFixed(1)}%` : "belum ada"})</td></tr>
+            <tr><td>Pesan tersimpan di server</td><td>${metrics.persisted}</td></tr>
+            <tr><td>Jumlah riwayat dimuat</td><td>${metrics.historyCount}</td></tr>
+            <tr><td>Latensi RTT rata-rata</td><td>${averageRtt === null ? "menunggu pesan balasan" : `${averageRtt.toFixed(1)} ms`}</td></tr>
+            <tr><td>Waktu pengambilan riwayat (client)</td><td>${metrics.historyMs === null ? "menunggu" : `${metrics.historyMs.toFixed(1)} ms`}</td></tr>
+            <tr><td>Waktu query riwayat (server)</td><td>${metrics.serverHistoryMs === null ? "menunggu" : `${metrics.serverHistoryMs.toFixed(1)} ms`}</td></tr>
+          </tbody>
+        </table>
+        <div class="metric-chart" role="img" aria-label="Grafik durasi sesi">
+          ${bars.map(([label, value]) => `
+            <div class="metric-bar-row">
+              <span>${label}</span>
+              <div><i style="width:${Math.max(1, (value / maxValue) * 100)}%"></i></div>
+              <b>${value.toFixed(1)} ms</b>
+            </div>`).join("")}
+        </div>
+        <small>RTT dihitung dari pengiriman sampai balasan browser lawan; bukan latensi satu arah. Data ini hanya untuk sesi ini.</small>
+      </details>`;
   }
 
   function showSystemMessage(text) {
     messages.insertAdjacentHTML("beforeend", `<div class="system">${escapeHtml(text)}</div>`);
   }
 
-  // Teks asli hanya ditampilkan setelah pengguna memverifikasi password akunnya.
   function showChatMessage(dataBytes, sender, outgoing, timestamp) {
     const signal = createSignalFrame(dataBytes);
     const frameCount = signal.bits.length / 11;
@@ -466,7 +631,6 @@ function startWebRTC(roomId) {
     const passwordInput = form.elements.password;
     const error = message.querySelector(".translation-error");
     const translatedText = message.querySelector(".translated-text");
-
     translateButton.addEventListener("click", () => {
       translateButton.hidden = true;
       form.hidden = false;
@@ -483,7 +647,7 @@ function startWebRTC(roomId) {
           method: "POST",
           body: JSON.stringify({ password: passwordInput.value }),
         });
-        translatedText.textContent = bytesToText(dataBytes  );
+        translatedText.textContent = bytesToText(dataBytes);
         translatedText.hidden = false;
         form.hidden = true;
       } catch (requestError) {
@@ -503,6 +667,9 @@ function startWebRTC(roomId) {
     updateStatus();
 
     channel.onopen = () => {
+      if (metrics.connectionMs === null) {
+        metrics.connectionMs = performance.now() - metrics.startedAt;
+      }
       statuses.channel = "open";
       updateStatus();
       showSystemMessage("DataChannel terbuka. Pesan dikirim langsung.");
@@ -514,26 +681,45 @@ function startWebRTC(roomId) {
       updateStatus();
     };
 
-    channel.onmessage = (event) => {
-      const message = JSON.parse(event.data);
-      if (message.type === "hello") {
-        document.querySelector("#peer-name").textContent = message.username;
-      }
-      if (message.type === "chat") {
-        const bytes = base64ToBytes(message.cipher);
-        const dataBytes = decryptBytes(bytes, roomId);
-        showChatMessage(dataBytes, message.sender, false, message.timestamp);
+    channel.onmessage = async (event) => {
+      try {
+        const message = JSON.parse(event.data);
+        if (message.type === "hello") {
+          document.querySelector("#peer-name").textContent = message.username;
+          return;
+        }
+        if (message.type === "receipt") {
+          const sentAt = pendingMessages.get(message.id);
+          if (sentAt !== undefined) {
+            metrics.delivered += 1;
+            metrics.rtts.push(performance.now() - sentAt);
+            pendingMessages.delete(message.id);
+            renderMetrics();
+          }
+          return;
+        }
+        if (message.type === "chat") {
+          const frameBits = await decryptFrame(message, activeRoomKey);
+          const dataBytes = frameBitsToBytes(frameBits);
+          if (!dataBytes) throw new Error("Frame pesan tidak valid (START/PARITY/END).");
+          showChatMessage(dataBytes, message.sender, false, message.timestamp);
+          channel.send(JSON.stringify({ type: "receipt", id: message.id }));
+        }
+      } catch (error) {
+        showSystemMessage(`Pesan tidak dapat diverifikasi atau dibuka: ${error.message}`);
       }
     };
   }
 
-  function createPeerConnection(peerId) {
+  async function createPeerConnection(peerId) {
     peerConnection?.close();
     remoteSocketId = peerId;
     waitingCandidates = [];
 
+    const iceServers = await iceServersPromise;
+    if (!iceServers) throw new Error("Konfigurasi ICE tidak tersedia.");
     peerConnection = new RTCPeerConnection({
-      iceServers: [{ urls: "stun:stun.l.google.com:19302" }],
+      iceServers,
     });
 
     peerConnection.onicecandidate = (event) => {
@@ -548,6 +734,11 @@ function startWebRTC(roomId) {
     peerConnection.onconnectionstatechange = () => {
       statuses.peer = peerConnection.connectionState;
       updateStatus();
+      if (peerConnection.connectionState === "connected") {
+        updateIceRoute().catch((error) => {
+          document.querySelector("#room-error").textContent = `Gagal membaca rute ICE: ${error.message}`;
+        });
+      }
     };
 
     peerConnection.oniceconnectionstatechange = () => {
@@ -561,6 +752,21 @@ function startWebRTC(roomId) {
     return peerConnection;
   }
 
+  async function updateIceRoute() {
+    if (!peerConnection) return;
+    const stats = await peerConnection.getStats();
+    const transport = [...stats.values()].find((item) => item.type === "transport");
+    const pair = transport?.selectedCandidatePairId
+      ? stats.get(transport.selectedCandidatePairId)
+      : [...stats.values()].find(
+        (item) => item.type === "candidate-pair" && item.state === "succeeded" && item.nominated,
+      );
+    const localCandidate = pair && stats.get(pair.localCandidateId);
+    const remoteCandidate = pair && stats.get(pair.remoteCandidateId);
+    metrics.iceRoute = `${localCandidate?.candidateType || "?"} / ${remoteCandidate?.candidateType || "?"}`;
+    renderMetrics();
+  }
+
   async function addWaitingCandidates() {
     for (const candidate of waitingCandidates) {
       await peerConnection.addIceCandidate(candidate);
@@ -569,8 +775,10 @@ function startWebRTC(roomId) {
   }
 
   socket.on("connect", () => {
+    metrics.signalingMs = performance.now() - metrics.startedAt;
     statuses.signaling = "connected";
     updateStatus();
+    historyRequestedAt = performance.now();
     socket.emit("join-room", { roomId, username });
   });
 
@@ -582,21 +790,32 @@ function startWebRTC(roomId) {
 
   // Server mengirim riwayat chat dari database saat kita masuk (atau tersambung
   // ulang ke) room. Tampilan dikosongkan dulu agar pesan tidak dobel.
-  socket.on("room-joined", ({ history = [] }) => {
+  socket.on("room-joined", async ({ history = [], historyLoadMs = 0 }) => {
+    metrics.historyMs = performance.now() - historyRequestedAt;
+    metrics.serverHistoryMs = Number(historyLoadMs);
+    metrics.historyCount = history.length;
     messages.innerHTML = "";
-    history.forEach((item) => {
-      showChatMessage(
-        Uint8Array.from(item.bytes),
-        item.sender,
-        item.outgoing,
-        item.timestamp,
-      );
-    });
+    for (const item of history) {
+      try {
+        let dataBytes;
+        if (item.iv && item.cipher) {
+          const frameBits = await decryptFrame(item, activeRoomKey);
+          dataBytes = frameBitsToBytes(frameBits);
+          if (!dataBytes) throw new Error("Frame riwayat tidak valid.");
+        } else {
+          dataBytes = Uint8Array.from(item.bytes || []);
+        }
+        showChatMessage(dataBytes, item.sender, item.outgoing, item.timestamp);
+      } catch (error) {
+        showSystemMessage(`Riwayat ${escapeHtml(item.sender)} tidak dapat dibuka: ${error.message}`);
+      }
+    }
     showSystemMessage(
       history.length
         ? `Riwayat dimuat (${history.length} pesan terakhir).`
         : "Belum ada riwayat chat di room ini.",
     );
+    renderMetrics();
   });
 
   socket.on("room-full", () => {
@@ -605,21 +824,33 @@ function startWebRTC(roomId) {
     updateStatus();
   });
 
+  socket.on("join-error", ({ message }) => {
+    document.querySelector("#room-error").textContent = message || "Tidak dapat bergabung ke room.";
+  });
+
   socket.on("peer-joined", async ({ socketId, username: peerName }) => {
     document.querySelector("#peer-name").textContent = peerName;
-    const connection = createPeerConnection(socketId);
-    setupDataChannel(connection.createDataChannel("chat"));
-    await connection.setLocalDescription(await connection.createOffer());
-    socket.emit("offer", { to: socketId, sdp: connection.localDescription.toJSON() });
+    try {
+      const connection = await createPeerConnection(socketId);
+      setupDataChannel(connection.createDataChannel("chat"));
+      await connection.setLocalDescription(await connection.createOffer());
+      socket.emit("offer", { to: socketId, sdp: connection.localDescription.toJSON() });
+    } catch (error) {
+      document.querySelector("#room-error").textContent = `Gagal menyiapkan koneksi: ${error.message}`;
+    }
   });
 
   socket.on("offer", async ({ from, sdp, username: peerName }) => {
     document.querySelector("#peer-name").textContent = peerName;
-    const connection = createPeerConnection(from);
-    await connection.setRemoteDescription(sdp);
-    await addWaitingCandidates();
-    await connection.setLocalDescription(await connection.createAnswer());
-    socket.emit("answer", { to: from, sdp: connection.localDescription.toJSON() });
+    try {
+      const connection = await createPeerConnection(from);
+      await connection.setRemoteDescription(sdp);
+      await addWaitingCandidates();
+      await connection.setLocalDescription(await connection.createAnswer());
+      socket.emit("answer", { to: from, sdp: connection.localDescription.toJSON() });
+    } catch (error) {
+      document.querySelector("#room-error").textContent = `Gagal menanggapi signaling: ${error.message}`;
+    }
   });
 
   socket.on("answer", async ({ from, sdp }) => {
@@ -662,9 +893,11 @@ function startWebRTC(roomId) {
     peerConnection = null;
     remoteSocketId = null;
     waitingCandidates = [];
+    pendingMessages.clear();
+    activeRoomKey = "";
   }
 
-  document.querySelector("#message-form").addEventListener("submit", (event) => {
+  document.querySelector("#message-form").addEventListener("submit", async (event) => {
     event.preventDefault();
     const text = input.value.trim();
     if (!text || !dataChannel || dataChannel.readyState !== "open") return;
@@ -674,24 +907,40 @@ function startWebRTC(roomId) {
       return;
     }
 
-    const bytes = encrypt(text, roomId);
     const dataBytes = asciiToBytes(text);
     const frame = encodeStoredMessage(dataBytes);
-    if (frame.length > 65535) {
-      showSystemMessage("Pesan terlalu panjang untuk disimpan (maksimal 5957 karakter).");
+    if (dataBytes.length > MAX_MESSAGE_CHARS) {
+      showSystemMessage("Pesan terlalu panjang (maksimal 5955 karakter).");
       return;
     }
-    const message = {
-      type: "chat",
-      sender: username,
-      cipher: bytesToBase64(bytes),
-      timestamp: Date.now(),
-    };
 
-    dataChannel.send(JSON.stringify(message));
-    socket.emit("save-chat", { frame });
-    showChatMessage(dataBytes, username, true, message.timestamp);
-    input.value = "";
+    try {
+      const envelope = await encryptFrame(frame, activeRoomKey);
+      const id = bytesToBase64Url(crypto.getRandomValues(new Uint8Array(16)));
+      const message = {
+        type: "chat",
+        id,
+        ...envelope,
+        sender: username,
+        timestamp: Date.now(),
+      };
+      dataChannel.send(JSON.stringify(message));
+      metrics.sent += 1;
+      pendingMessages.set(id, performance.now());
+      socket.timeout(5000).emit("save-chat", envelope, (error, result) => {
+        if (error || !result?.saved) {
+          showSystemMessage("Pesan terkirim langsung, tetapi penyimpanan riwayat gagal.");
+          return;
+        }
+        metrics.persisted += 1;
+        renderMetrics();
+      });
+      showChatMessage(dataBytes, username, true, message.timestamp);
+      input.value = "";
+      renderMetrics();
+    } catch (error) {
+      showSystemMessage(`Pesan gagal dienkripsi atau dikirim: ${error.message}`);
+    }
   });
 
   updateStatus();
@@ -711,10 +960,18 @@ function routePage() {
   }
 
   if (parts[0] === "profile") {
+    pendingRoomKey = "";
     showProfilePage();
   } else if (parts[0] === "room" && roomPattern.test(normalizeRoomId(parts[1]))) {
-    showRoomPage(normalizeRoomId(parts[1]));
+    const roomKey = pendingRoomKey;
+    pendingRoomKey = "";
+    if (!roomKey) {
+      showHomePage("Kunci rahasia tidak ada di URL. Masukkan kembali Room ID dan kunci.");
+      return;
+    }
+    showRoomPage(normalizeRoomId(parts[1]), roomKey);
   } else {
+    pendingRoomKey = "";
     showHomePage();
   }
 }

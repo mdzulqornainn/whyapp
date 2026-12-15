@@ -1,9 +1,7 @@
-"""Ubah isi kolom `chat.pesan` format lama (level Differential Manchester,
-awalan dm1:/dm2:/dm3:) menjadi frame bit (START + DATA + PARITY + END).
+"""Ubah isi kolom `chat.pesan` format sinyal lama menjadi frame bit.
 
-Jalankan sekali:  python migrate_pesan.py
-Baris yang sudah berupa frame bit dibiarkan. Baris yang tidak bisa dibaca
-hanya dilaporkan, tidak diubah.
+Jalankan sekali sebagai akun database yang memiliki hak UPDATE.
+Record AES-GCM berversi dilewati; migrasi ini tidak mendekripsi pesan.
 """
 
 import asyncio
@@ -15,11 +13,15 @@ from app import bytes_to_frame_bits, decode_stored_message, frame_bits_to_bytes
 
 
 async def main() -> None:
+    mysql_user = os.getenv("MYSQL_USER")
+    mysql_password = os.getenv("MYSQL_PASSWORD")
+    if not mysql_user or not mysql_password:
+        raise RuntimeError("Atur MYSQL_USER dan MYSQL_PASSWORD untuk migrasi.")
     connection = await aiomysql.connect(
         host=os.getenv("MYSQL_HOST", "127.0.0.1"),
         port=int(os.getenv("MYSQL_PORT", "3306")),
-        user=os.getenv("MYSQL_USER", "root"),
-        password=os.getenv("MYSQL_PASSWORD", ""),
+        user=mysql_user,
+        password=mysql_password,
         db=os.getenv("MYSQL_DATABASE", "whyapp"),
         charset="utf8mb4",
         autocommit=False,
@@ -30,10 +32,18 @@ async def main() -> None:
             await cursor.execute("SELECT id_chat, pesan FROM chat")
             rows = await cursor.fetchall()
             for id_chat, pesan in rows:
-                if frame_bits_to_bytes(pesan) is not None:
+                if isinstance(pesan, bytes) and pesan.startswith(b"\x01"):
                     skipped += 1
                     continue
-                data_bytes = decode_stored_message(pesan)
+                legacy_value = (
+                    pesan.decode("ascii", errors="ignore")
+                    if isinstance(pesan, bytes)
+                    else pesan
+                )
+                if frame_bits_to_bytes(legacy_value) is not None:
+                    skipped += 1
+                    continue
+                data_bytes = decode_stored_message(legacy_value)
                 if data_bytes is None:
                     failed += 1
                     print(f"Tidak bisa dibaca, dilewati: id_chat={id_chat}")
